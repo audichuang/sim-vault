@@ -2555,7 +2555,7 @@ LOKI_TIMEOUT = 5               # the whole push, DNS included
 # A command line naming a device by name only counts when one of these tools is on it.
 # A UDID on any command line counts (idb_companion --udid, ./ui.sh <UDID>).
 REAP_NAME_TOOLS = {"xcodebuild", "xcrun", "simctl", "sim-vault", "sim_vault", "xctrace",
-                   "instruments"}
+                   "instruments", "heavy"}
 LOKI_CONF = os.environ.get("SIM_VAULT_LOKI") or os.path.expanduser(
     "~/.config/sim-vault/loki.json")
 
@@ -2665,23 +2665,35 @@ def mentions_name(text, name, names=()):
     return False
 
 
-def device_leases(name, present):
-    """(lease views, error) of leases that hold this device. Legacy leases on a UDID that
-    no longer exists do not count (gc lists them)."""
-    leases, held, unreadable = lease_snapshot(lease_dir(name), quiet=True)
-    views = []
-    for lease in leases:
-        if lease.get("kind") == "held":
-            continue
-        if lease.get("kind") != "session" and lease.get("udid") not in present:
-            continue
-        age = lease_age(lease)
-        views.append({"owner": lease.get("owner"), "kind": lease.get("kind") or "legacy",
-                      "ageSeconds": round(age) if age is not None else None})
-    for lease in held:
-        if lease.get("alive"):
-            views.append({"owner": lease.get("owner") or held_label(lease), "kind": "held",
-                          "ageSeconds": None})
+def lease_snapshots(names):
+    """{lease directory: lease_snapshot} for every directory under LEASE_DIR and the names."""
+    try:
+        dirs = {os.path.join(LEASE_DIR, e) for e in os.listdir(LEASE_DIR)}
+    except FileNotFoundError:
+        dirs = set()
+    dirs |= {lease_dir(n) for n in names}
+    return {d: lease_snapshot(d, quiet=True) for d in sorted(dirs) if not os.path.isfile(d)}
+
+
+def device_leases(name, udid, present, snapshots):
+    """(lease views, error) of leases that hold this device: those filed under its name,
+    and those under another name that record its UDID (a device renamed after `ensure`).
+    Legacy leases on a UDID that no longer exists do not count (gc lists them)."""
+    own, views, unreadable = lease_dir(name), [], []
+    for directory, (leases, held, bad) in snapshots.items():
+        mine = directory == own
+        unreadable += bad if mine else []
+        for lease in leases:
+            if lease.get("kind") == "held" or not (lease.get("udid") == udid if not mine else (
+                    lease.get("kind") == "session" or lease.get("udid") in present)):
+                continue
+            age = lease_age(lease)
+            views.append({"owner": lease.get("owner"), "kind": lease.get("kind") or "legacy",
+                          "ageSeconds": round(age) if age is not None else None})
+        for lease in held:
+            if lease.get("alive") and (mine or lease.get("udid") == udid):
+                views.append({"owner": lease.get("owner") or held_label(lease), "kind": "held",
+                              "ageSeconds": None})
     error = f"unreadable lease file(s): {', '.join(unreadable)}" if unreadable else None
     return views, error
 
@@ -2775,30 +2787,58 @@ def on_reap_timeout(_signum, _frame):
 
 
 def reap_report(recent=REAP_RECENT):
+    by_udid, by_name, ok_names, history_error = history_last_use()
+    prefixes, archived = known_names(ok_names)
+    ps_text = ps_output("-axww", "-o", "pid=,args=")
+    ctx = {"now": time.time(), "recent": recent, "byUdid": by_udid, "byName": by_name,
+           "historyError": history_error, "prefixes": prefixes, "archived": archived,
+           "processes": host_processes(ps_text or "", os.getpid()),
+           "psError": None if ps_text is not None else "process list (ps) unreadable"}
+    devices = all_devices(timeout=REAP_LIST_TIMEOUT)
+    present = {d["udid"] for d in devices}
+    ctx["names"] = {d["name"] for d in devices}
+    try:
+        snapshots, snapshot_error = lease_snapshots(ctx["names"]), None
+    except OSError as exc:
+        snapshots, snapshot_error = {}, f"cannot read leases: {exc}"
+    rows = []
+    for device in sorted(devices, key=lambda d: (d["name"], d["udid"])):
+        try:
+            leases, lease_error = device_leases(device["name"], device["udid"], present,
+                                                snapshots)
+            lease_error = lease_error or snapshot_error
+        except OSError as exc:
+            leases, lease_error = [], f"cannot read leases: {exc}"
+        row = classify(device, leases, lease_error, ctx)
+        if row["verdict"] in ("reclaimable", "undetermined"):
+            row["bytes"] = dir_bytes(os.path.join(DEFAULT_SET, device["udid"]))
+        rows.append(row)
+    return {"mode": "report", "devices": rows, "summary": reap_summary(rows, ctx)}
+
+
+def reap_run(recent=REAP_RECENT, push=False):
+    """The report and its Loki push under one REAP_TIMEOUT alarm (reading the Loki config
+    included). A push that runs out of time is one warning; the result still stands."""
     previous = signal.signal(signal.SIGALRM, on_reap_timeout)
     signal.alarm(REAP_TIMEOUT)
     try:
-        by_udid, by_name, ok_names, history_error = history_last_use()
-        prefixes, archived = known_names(ok_names)
-        ps_text = ps_output("-axww", "-o", "pid=,args=")
-        ctx = {"now": time.time(), "recent": recent, "byUdid": by_udid, "byName": by_name,
-               "historyError": history_error, "prefixes": prefixes, "archived": archived,
-               "processes": host_processes(ps_text or "", os.getpid()),
-               "psError": None if ps_text is not None else "process list (ps) unreadable"}
-        devices = all_devices(timeout=REAP_LIST_TIMEOUT)
-        present = {d["udid"] for d in devices}
-        ctx["names"] = {d["name"] for d in devices}
-        rows = []
-        for device in sorted(devices, key=lambda d: (d["name"], d["udid"])):
+        try:
+            result = reap_report(recent)
+        except BaseException as exc:
+            if push:
+                signal.alarm(max(1, int(LOKI_TIMEOUT) + 1))   # the error line gets its own
+                try:
+                    push_loki(loki_values(
+                        error=f"{getattr(exc, 'kind', type(exc).__name__)}: {exc}"))
+                except Fail as late:
+                    log(f"warning: Loki not pushed: {late}")
+            raise
+        if push:
             try:
-                leases, lease_error = device_leases(device["name"], present)
-            except OSError as exc:
-                leases, lease_error = [], f"cannot read leases: {exc}"
-            row = classify(device, leases, lease_error, ctx)
-            if row["verdict"] in ("reclaimable", "undetermined"):
-                row["bytes"] = dir_bytes(os.path.join(DEFAULT_SET, device["udid"]))
-            rows.append(row)
-        return {"mode": "report", "devices": rows, "summary": reap_summary(rows, ctx)}
+                push_loki(loki_values(result))
+            except Fail as late:
+                log(f"warning: Loki not pushed: {late}")
+        return result
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
@@ -3230,14 +3270,7 @@ def main():
             if not args.report:
                 raise Fail("reap only has a report mode", EXIT_USAGE, "usage",
                            "run `sim-vault reap --report`")
-            try:
-                result = reap_report(args.recent)
-            except BaseException as exc:
-                if args.push:
-                    push_loki(loki_values(error=f"{getattr(exc, 'kind', type(exc).__name__)}: {exc}"))
-                raise
-            if args.push:
-                push_loki(loki_values(result))
+            result = reap_run(args.recent, args.push)
             if not as_json:
                 print_reap(result)
         else:

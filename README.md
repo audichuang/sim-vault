@@ -146,6 +146,9 @@ Known limits, to settle before an acting mode exists:
 - An anonymous session lease always counts as in use.
 - A history line cut short at the end of the file is skipped; a rotated history loses
   older use times.
+- `ps` runs under `LC_ALL=C`, so a device name with non-ASCII characters may not match a
+  command line by name (its UDID still does).
+- `du` stuck in uninterruptible I/O (a hung disk) can keep the run past the 300 s limit.
 
 ## Security
 

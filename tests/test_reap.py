@@ -77,6 +77,9 @@ class HostProcesses(unittest.TestCase):
                      "xcrun simctl launch MC iPad mini com.x.app"):
             self.assertTrue(self.in_use(line), line)
         self.assertFalse(self.in_use("/bin/sh ./ui.sh MC iPad mini"))
+        # ps drops the quotes of `heavy -- ./ui.sh "MC iPad mini"`.
+        self.assertTrue(self.in_use("/usr/bin/python3 /Users/u/.local/bin/heavy -- ./ui.sh "
+                                    "MC iPad mini"))
         self.assertFalse(self.in_use("xcrun simctl boot MC iPad mini 2"))
         self.assertTrue(self.in_use("xcrun simctl boot MC iPad mini 2", name="MC iPad mini 2"))
 
@@ -207,9 +210,32 @@ class Helpers(unittest.TestCase):
                 mock.patch.object(sv, "history_last_use", slow):
             started = time.monotonic()
             with self.assertRaises(sv.Fail) as caught:
-                sv.reap_report()
+                sv.reap_run()
         self.assertEqual(caught.exception.kind, "timeout")
         self.assertLess(time.monotonic() - started, 4)
+
+    def test_loki_config_that_blocks_is_inside_the_time_limit(self):
+        fifo = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"svf-{os.getpid()}")
+        os.mkfifo(fifo)   # no writer: open() blocks
+        result = {"mode": "report", "devices": [], "summary": {"devices": 0}}
+        lines = []
+        try:
+            with mock.patch.object(sv, "REAP_TIMEOUT", 1), \
+                    mock.patch.object(sv, "LOKI_TIMEOUT", 0.5), \
+                    mock.patch.object(sv, "LOKI_CONF", fifo), \
+                    mock.patch.object(sv, "log", lines.append):
+                started = time.monotonic()
+                with mock.patch.object(sv, "reap_report", return_value=result):
+                    self.assertIs(sv.reap_run(push=True), result)   # push lost, result kept
+                with mock.patch.object(sv, "reap_report", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        sv.reap_run(push=True)   # the error line blocks too, also bounded
+                elapsed = time.monotonic() - started
+        finally:
+            os.remove(fifo)
+        self.assertLess(elapsed, 5)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(all("Loki not pushed" in line for line in lines), lines)
 
     def test_loki_push_is_bounded_when_the_server_never_answers(self):
         server = socket.socket()
@@ -325,6 +351,15 @@ class ReapEndToEnd(SimVaultCase):
         self.assertEqual(self.sv("ensure", "SVTEST l", "--lease", "owner1").returncode, 0)
         self.make_history_old("SVTEST l", udid)   # only the lease may keep it in use
         row = self.reap()[1]["SVTEST l"]
+        self.assertEqual(row["verdict"], "in-use")
+        self.assertEqual([l["owner"] for l in row["signals"]["leases"]], ["owner1"])
+
+    def test_lease_follows_a_renamed_device(self):
+        udid = self.create("SVTEST old")
+        self.assertEqual(self.sv("ensure", "SVTEST old", "--lease", "owner1").returncode, 0)
+        self.patch_device(udid, name="SVTEST new")   # renamed after ensure
+        self.make_history_old("SVTEST new", udid)
+        row = self.reap()[1]["SVTEST new"]
         self.assertEqual(row["verdict"], "in-use")
         self.assertEqual([l["owner"] for l in row["signals"]["leases"]], ["owner1"])
 
