@@ -5,9 +5,12 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 from test_sim_vault import SCRIPT, SimVaultCase
 
@@ -16,16 +19,15 @@ _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 sv = importlib.util.module_from_spec(_spec)
 _loader.exec_module(sv)
 
-UDID = "DACF6274-E794-4A7F-9BE9-FD3A06819573"
-OTHER = "11111111-2222-3333-4444-555555555555"
+UDID = "FAKEUDID-0000-0000-0000-000000000001"
+OTHER = "FAKEUDID-0000-0000-0000-000000000002"
 NOW = 1_800_000_000.0
 
 
 def ctx(**over):
     base = {"now": NOW, "recent": sv.REAP_RECENT, "byUdid": {}, "byName": {},
             "historyError": None, "prefixes": {"MC", "DD"},
-            "archived": {"MC iPad mini"}, "vaultReadable": True, "heavyText": "",
-            "heavyState": "ok", "hostProcesses": [], "psError": None,
+            "archived": {"MC iPad mini"}, "processes": [], "psError": None,
             "names": {"MC iPad mini", "MC iPad mini 2"}}
     base.update(over)
     return base
@@ -40,51 +42,55 @@ def classify(dev=None, leases=(), lease_error=None, **over):
     return sv.classify(dev or device(), list(leases), lease_error, ctx(**over))
 
 
-class HostProcessFilter(unittest.TestCase):
-    PS = "\n".join([
-        f"  101 /Library/Developer/CoreSimulator/Volumes/iOS/launchd_sim "
-        f"/Users/u/Library/Developer/CoreSimulator/Devices/{UDID}/data/var/run/launchd_bootstrap.plist",
-        f"  102 /Users/u/Library/Developer/CoreSimulator/Devices/{UDID}/data/Containers/Bundle/"
-        f"Application/X/App.app/App",
-        f"  103 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test "
-        f"-destination id={UDID}",
-        f"  104 /usr/bin/python3 /Users/u/.local/bin/sim-vault run MC iPad mini --lease x -- t",
-        f"  105 xcrun simctl spawn {UDID} log stream",
-        f"  106 grep {UDID}",
-        f"  107 /usr/bin/xcrun simctl list devices",
-        f"  108 sim-vault reap --report",
-    ])
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
-    def test_only_host_tools_count(self):
-        pids = [pid for pid, _ in sv.host_tool_processes(self.PS, self_pid=108)]
-        self.assertEqual(pids, [103, 104, 105, 107])
 
-    def test_device_processes_alone_do_not_mark_in_use(self):
-        ps = "\n".join(self.PS.splitlines()[:2])
-        row = classify(state="Booted", hostProcesses=sv.host_tool_processes(ps))
-        self.assertEqual(row["signals"]["hostProcesses"], [])
-        self.assertEqual(row["verdict"], "reclaimable")
+def procs(*lines):
+    return sv.host_processes("\n".join(f"  {100 + i} {line}" for i, line in enumerate(lines)))
 
-    def test_xcodebuild_on_udid_marks_in_use(self):
-        row = classify(hostProcesses=sv.host_tool_processes(self.PS, self_pid=108))
-        self.assertEqual(row["verdict"], "in-use")
-        self.assertEqual([h["pid"] for h in row["signals"]["hostProcesses"]], [103, 104, 105])
 
-    def test_exact_name_only(self):
-        self.assertTrue(sv.mentions("-destination platform=iOS Simulator,name=MC iPad mini,OS=27",
-                                    "MC iPad mini", None))
-        self.assertTrue(sv.mentions("sim-vault park MC iPad mini --shutdown", "MC iPad mini", None))
+class HostProcesses(unittest.TestCase):
+    def in_use(self, *lines, name="MC iPad mini"):
+        row = classify(device(name=name), processes=procs(*lines))
+        return row["verdict"] == "in-use"
+
+    def test_device_side_processes_do_not_count(self):
+        self.assertFalse(self.in_use(
+            f"/Library/Developer/CoreSimulator/Volumes/iOS/launchd_sim "
+            f"/Users/u/Library/Developer/CoreSimulator/Devices/{UDID}/data/launchd.plist",
+            f"/Users/u/Library/Developer/CoreSimulator/Devices/{UDID}/data/Containers/Bundle/"
+            f"Application/X/My App.app/My App -name MC iPad mini"))
+
+    def test_udid_on_any_host_command_line_counts(self):
+        for line in (f"/usr/local/bin/idb_companion --udid {UDID}",
+                     f"/bin/sh ./ui.sh {UDID.lower()}",
+                     f"/Applications/Xcode 27.app/Contents/Developer/usr/bin/xcodebuild test "
+                     f"-destination id={UDID}"):
+            self.assertTrue(self.in_use(line), line)
+
+    def test_name_counts_only_next_to_a_tool(self):
+        for line in ("/Applications/Xcode 27.app/Contents/Developer/usr/bin/xcodebuild test "
+                     "-destination platform=iOS Simulator,name=MC iPad mini test",
+                     "/usr/bin/python3 -m sim_vault run MC iPad mini --lease x -- t",
+                     "/usr/bin/python3 /Users/u/.local/bin/sim-vault park MC iPad mini",
+                     "xcrun simctl launch MC iPad mini com.x.app"):
+            self.assertTrue(self.in_use(line), line)
+        self.assertFalse(self.in_use("/bin/sh ./ui.sh MC iPad mini"))
+        self.assertFalse(self.in_use("xcrun simctl boot MC iPad mini 2"))
+        self.assertTrue(self.in_use("xcrun simctl boot MC iPad mini 2", name="MC iPad mini 2"))
+
+    def test_own_pid_is_left_out(self):
+        rows = sv.host_processes(f"  7 sim-vault reap {UDID}\n  8 x {UDID}", self_pid=7)
+        self.assertEqual([p["pid"] for p in rows], [8])
+
+    def test_name_boundary(self):
         both = {"MC iPad mini", "MC iPad mini 2"}
-        self.assertFalse(sv.mentions("sim-vault park MC iPad mini 2 --shutdown",
-                                     "MC iPad mini", None, both))
+        self.assertFalse(sv.mentions_name("park MC iPad mini 2 --shutdown", "MC iPad mini", both))
         # Without a local "MC iPad mini 2" the hit counts: missing a user is the unsafe side.
-        self.assertTrue(sv.mentions("sim-vault park MC iPad mini 2 --shutdown",
-                                    "MC iPad mini", None, {"MC iPad mini"}))
-        for text in ("xcodebuild -destination platform=iOS Simulator,name=MC iPad mini test",
-                     "xcrun simctl launch MC iPad mini com.x.app",
-                     "uses MC iPad mini 2 and MC iPad mini"):
-            self.assertTrue(sv.mentions(text, "MC iPad mini", None, both), text)
-        self.assertTrue(sv.mentions(f"id={UDID.lower()}", "x", UDID))
+        self.assertTrue(sv.mentions_name("park MC iPad mini 2", "MC iPad mini", {"MC iPad mini"}))
+        self.assertTrue(sv.mentions_name("uses MC iPad mini 2 and MC iPad mini",
+                                         "MC iPad mini", both))
 
 
 class Verdicts(unittest.TestCase):
@@ -93,17 +99,10 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(row["verdict"], "in-use")
         self.assertIn("lease: mc:ci (held)", row["reasons"])
 
-    def test_heavy_holder_or_waiter_is_in_use(self):
-        text = "build（預設名額 2）\n  排隊  pid 9 起於 11-28 05:00:00：['./ui.sh', 'MC iPad mini']（/p）\n"
-        self.assertEqual(classify(heavyText=text)["verdict"], "in-use")
-        self.assertEqual(classify(heavyText=text.replace("mini", "mini 2"))["verdict"],
-                         "reclaimable")
-
     def test_history_threshold(self):
         self.assertEqual(classify(byName={"MC iPad mini": NOW - 29 * 60})["verdict"], "in-use")
         row = classify(byUdid={UDID: NOW - 31 * 60})
-        self.assertEqual(row["verdict"], "reclaimable")
-        self.assertEqual(row["idleSeconds"], 31 * 60)
+        self.assertEqual((row["verdict"], row["idleSeconds"]), ("reclaimable", 31 * 60))
         self.assertEqual(classify(byUdid={UDID: NOW - 31 * 60}, recent=3600)["verdict"],
                          "in-use")
 
@@ -111,21 +110,33 @@ class Verdicts(unittest.TestCase):
         row = classify(byUdid={UDID: NOW - 7200}, byName={"MC iPad mini": NOW - 60})
         self.assertEqual(row["idleSeconds"], 60)
 
+    def test_boot_time_counts_while_booted(self):
+        booted = device(state="Booted", lastBootedAt=iso(NOW - 600))
+        row = classify(booted, byUdid={UDID: NOW - 7 * 3600})
+        self.assertEqual((row["verdict"], row["idleSeconds"]), ("in-use", 600))
+        self.assertFalse(row["overHardLimit"])
+        # A shut-down device's last boot says nothing about use now.
+        cold = device(state="Shutdown", lastBootedAt=iso(NOW - 600))
+        self.assertEqual(classify(cold)["idleSeconds"], None)
+
     def test_hard_limit(self):
-        over = classify(device(state="Booted"), byUdid={UDID: NOW - 6 * 3600 - 1})
+        quiet = NOW - 6 * 3600 - 1
+        over = classify(device(state="Booted", lastBootedAt=iso(quiet)), byUdid={UDID: quiet})
         self.assertTrue(over["overHardLimit"])
         self.assertEqual(over["verdict"], "reclaimable")
-        self.assertTrue(classify(device(state="Booted"))["overHardLimit"])   # never in history
+        self.assertTrue(classify(device(state="Booted", lastBootedAt=iso(quiet)))["overHardLimit"])
+        # No known use time at all: not marked.
+        self.assertFalse(classify(device(state="Booted"))["overHardLimit"])
         self.assertFalse(classify(device(state="Booted"),
                                   byUdid={UDID: NOW - 5 * 3600})["overHardLimit"])
-        self.assertFalse(classify(device(state="Shutdown"))["overHardLimit"])
-        leased = classify(device(state="Booted"),
+        self.assertFalse(classify(device(state="Shutdown"), byUdid={UDID: quiet})["overHardLimit"])
+        leased = classify(device(state="Booted"), byUdid={UDID: quiet},
                           leases=[{"owner": "o", "kind": "session", "ageSeconds": 1}])
         self.assertFalse(leased["overHardLimit"])
 
     def test_hard_limit_kept_next_to_in_use(self):
-        ps = f"  7 xcodebuild test -destination id={UDID}"
-        row = classify(device(state="Booted"), hostProcesses=sv.host_tool_processes(ps))
+        row = classify(device(state="Booted"), byUdid={UDID: NOW - 7 * 3600},
+                       processes=procs(f"xcodebuild test -destination id={UDID}"))
         self.assertEqual(row["verdict"], "in-use")
         self.assertTrue(row["overHardLimit"])
 
@@ -137,12 +148,10 @@ class Verdicts(unittest.TestCase):
 
     def test_unreadable_signal_is_undetermined_not_reclaimable(self):
         self.assertEqual(classify(psError="ps unreadable")["verdict"], "undetermined")
-        self.assertEqual(classify(heavyState="heavy status exited 1")["verdict"], "undetermined")
         self.assertEqual(classify(lease_error="unreadable lease file(s): x")["verdict"],
                          "undetermined")
         self.assertEqual(classify(historyError="cannot read history")["verdict"],
                          "undetermined")
-        self.assertEqual(classify(heavyState="absent")["verdict"], "reclaimable")
 
     def test_in_use_wins_over_unreadable_signal(self):
         row = classify(psError="ps unreadable",
@@ -161,27 +170,68 @@ class Verdicts(unittest.TestCase):
                 dict(classify(device(name="ZZ x")), bytes=99)]
         s = sv.reap_summary(rows, ctx())
         self.assertEqual((s["reclaimable"], s["reclaimableBytes"], s["longestIdleSeconds"],
-                          s["reclaimableNoHistory"], s["bootedNoLease"], s["skipped"]),
+                          s["reclaimableNoUseTime"], s["bootedNoLease"], s["skipped"]),
                          (2, 15, 7200, 1, 1, 1))
 
 
-class HistoryParsing(unittest.TestCase):
-    def test_newest_line_per_device(self):
+class Helpers(unittest.TestCase):
+    def test_history_newest_line_and_successful_names(self):
         path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"svh-{os.getpid()}.jsonl")
         with open(path, "w") as h:
-            h.write(json.dumps({"ts": "2026-11-28T05:49:20+0800", "name": "A", "udid": "U"}) + "\n")
-            h.write("not json\n")
-            h.write(json.dumps({"ts": "2026-11-28T06:05:39+0800", "name": "A", "udid": None}) + "\n")
-            h.write(json.dumps({"ts": "2026-11-27T06:05:39+0800", "name": "A", "udid": "U"}) + "\n")
+            for record in ({"ts": "2026-11-28T05:49:20+0800", "name": "A x", "udid": "U", "rc": 0},
+                           {"ts": "2026-11-28T06:05:39+0800", "name": "A x", "udid": None, "rc": 8},
+                           {"ts": "2026-11-27T06:05:39+0800", "name": "A x", "udid": "U", "rc": 0},
+                           {"ts": "2026-11-27T06:05:39+0800", "name": "B typo", "rc": 2}):
+                h.write(json.dumps(record) + "\n")
+            h.write('{"ts": "2026-11-28T07:00:00+0800", "name": "A')   # cut short
         try:
-            by_udid, by_name, error = sv.history_last_use(path)
+            by_udid, by_name, ok_names, error = sv.history_last_use(path)
         finally:
             os.remove(path)
         self.assertIsNone(error)
         self.assertEqual(by_udid["U"], sv.parse_ts("2026-11-28T05:49:20+0800"))
-        self.assertEqual(by_name["A"], sv.parse_ts("2026-11-28T06:05:39+0800"))
+        self.assertEqual(by_name["A x"], sv.parse_ts("2026-11-28T06:05:39+0800"))
+        self.assertEqual(ok_names, {"A x"})
         self.assertEqual(sv.parse_ts("2026-11-27T21:49:20Z"),
                          sv.parse_ts("2026-11-28T05:49:20+0800"))
+
+    def test_du_total_used_despite_nonzero_exit(self):
+        done = subprocess.CompletedProcess([], 1, stdout="12\t/x\n", stderr="du: denied\n")
+        with mock.patch.object(sv.subprocess, "run", return_value=done):
+            self.assertEqual(sv.dir_bytes("/x"), 12 * 1024)
+
+    def test_whole_report_is_bounded(self):
+        def slow(*_a, **_k):
+            time.sleep(5)
+        with mock.patch.object(sv, "REAP_TIMEOUT", 1), \
+                mock.patch.object(sv, "history_last_use", slow):
+            started = time.monotonic()
+            with self.assertRaises(sv.Fail) as caught:
+                sv.reap_report()
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_loki_push_is_bounded_when_the_server_never_answers(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)   # accepts the connection, never answers
+        conf = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"svl-{os.getpid()}.json")
+        with open(conf, "w") as h:
+            json.dump({"url": f"http://127.0.0.1:{server.getsockname()[1]}"}, h)
+        lines = []
+        try:
+            with mock.patch.object(sv, "LOKI_CONF", conf), \
+                    mock.patch.object(sv, "LOKI_TIMEOUT", 0.5), \
+                    mock.patch.object(sv, "log", lines.append):
+                started = time.monotonic()
+                sv.push_loki([{"type": "summary"}])
+                elapsed = time.monotonic() - started
+        finally:
+            server.close()
+            os.remove(conf)
+        self.assertLess(elapsed, 2)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Loki", lines[0])
 
 
 class Capture(http.server.BaseHTTPRequestHandler):
@@ -200,39 +250,53 @@ class ReapEndToEnd(SimVaultCase):
     def history_path(self):
         return os.path.join(self.home, "Library/Developer/CoreSimulator/sim-vault/history.jsonl")
 
+    def write_history(self, *records):
+        os.makedirs(os.path.dirname(self.history_path()), exist_ok=True)
+        with open(self.history_path(), "w") as h:
+            for ts, name, udid in records:
+                h.write(json.dumps({"ts": ts, "cmd": "run", "name": name, "udid": udid,
+                                    "rc": 0}) + "\n")
+
+    def old(self, hours=7):
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() - hours * 3600))
+
     def seed(self):
         self.busy = self.create("SVTEST busy", state="Booted")
         self.idle = self.create("SVTEST idle", state="Booted")
         self.cold = self.create("SVTEST cold")
         self.alien = self.create("ZZ alien", state="Booted")
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        old = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() - 7 * 3600))
-        os.makedirs(os.path.dirname(self.history_path()), exist_ok=True)
-        with open(self.history_path(), "w") as h:
-            for ts, name, udid in ((old, "SVTEST idle", self.idle), (old, "SVTEST cold", None),
-                                   (stamp, "SVTEST busy", self.busy)):
-                h.write(json.dumps({"ts": ts, "cmd": "run", "name": name, "udid": udid}) + "\n")
-        with open(os.path.join(self.stub, "heavy"), "w") as h:
-            h.write("#!/bin/sh\necho 'build'\necho '  持有  slot 0  pid 1：[\"t\", \"SVTEST cold\"]'\n")
-        os.chmod(os.path.join(self.stub, "heavy"), 0o755)
+        self.write_history((self.old(), "SVTEST idle", self.idle),
+                           (self.old(), "SVTEST cold", None),
+                           (time.strftime("%Y-%m-%dT%H:%M:%S%z"), "SVTEST busy", self.busy))
+
+    def reap(self, *flags, **env):
+        r = self.sv("reap", "--report", "--json", *flags, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r, {row["name"]: row for row in json.loads(r.stdout)["devices"]}
 
     def test_report_classifies_and_changes_nothing(self):
         self.seed()
-        with open(self.history_path(), "rb") as h:
-            history = h.read()
-        with open(os.path.join(self.fake, "log")) as h:
-            before = len(h.readlines())
-        r = self.sv("reap", "--report", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        out = json.loads(r.stdout)
-        rows = {row["name"]: row for row in out["devices"]}
+        # A host process carrying the UDID, e.g. a project script.
+        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                   self.cold])
+        try:
+            with open(self.history_path(), "rb") as h:
+                history = h.read()
+            with open(os.path.join(self.fake, "log")) as h:
+                before = len(h.readlines())
+            r, rows = self.reap()
+        finally:
+            holder.kill()
+            holder.wait()
         self.assertEqual({n: rows[n]["verdict"] for n in rows},
                          {"SVTEST busy": "in-use", "SVTEST idle": "reclaimable",
                           "SVTEST cold": "in-use", "ZZ alien": "skip"})
+        self.assertEqual([p["pid"] for p in rows["SVTEST cold"]["signals"]["hostProcesses"]],
+                         [holder.pid])
         self.assertTrue(rows["SVTEST idle"]["overHardLimit"])
         self.assertIsInstance(rows["SVTEST idle"]["bytes"], int)
-        self.assertEqual(out["summary"]["bootedNoLease"], 3)
-        self.assertEqual(out["summary"]["heavy"], "ok")
+        self.assertIsNone(rows["SVTEST busy"]["bytes"])   # only candidates are measured
+        self.assertEqual(json.loads(r.stdout)["summary"]["bootedNoLease"], 3)
         # Read-only: only `simctl list`, no lease or lock files, history untouched.
         with open(os.path.join(self.fake, "log")) as h:
             calls = [json.loads(line) for line in h][before:]
@@ -244,21 +308,23 @@ class ReapEndToEnd(SimVaultCase):
         self.assertEqual({d["name"]: d.get("fakeState") for d in self.devices()}["SVTEST idle"],
                          "Booted")
 
-    def make_history_old(self, name, udid):
-        old = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() - 7 * 3600))
+    def test_failed_history_calls_do_not_make_a_prefix_known(self):
+        self.create("QQ typo")
+        os.makedirs(os.path.dirname(self.history_path()), exist_ok=True)
         with open(self.history_path(), "w") as h:
-            h.write(json.dumps({"ts": old, "cmd": "ensure", "name": name, "udid": udid}) + "\n")
+            h.write(json.dumps({"ts": self.old(), "cmd": "ensure", "name": "QQ typo",
+                                "rc": 3}) + "\n")
+        _, rows = self.reap()
+        self.assertEqual(rows["QQ typo"]["verdict"], "skip")
 
-    def verdict(self, name):
-        r = self.sv("reap", "--report", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return {row["name"]: row for row in json.loads(r.stdout)["devices"]}[name]
+    def make_history_old(self, name, udid):
+        self.write_history((self.old(), name, udid))
 
     def test_ensure_lease_is_in_use(self):
         udid = self.create("SVTEST l")
         self.assertEqual(self.sv("ensure", "SVTEST l", "--lease", "owner1").returncode, 0)
         self.make_history_old("SVTEST l", udid)   # only the lease may keep it in use
-        row = self.verdict("SVTEST l")
+        row = self.reap()[1]["SVTEST l"]
         self.assertEqual(row["verdict"], "in-use")
         self.assertEqual([l["owner"] for l in row["signals"]["leases"]], ["owner1"])
 
@@ -275,7 +341,7 @@ class ReapEndToEnd(SimVaultCase):
         with open(files[0], "w") as h:
             json.dump(lease, h)
         self.make_history_old("SVTEST l", udid)
-        row = self.verdict("SVTEST l")
+        row = self.reap()[1]["SVTEST l"]
         self.assertEqual((row["verdict"], row["signals"]["leases"]), ("reclaimable", []))
 
     def test_finished_held_lease_does_not_count(self):
@@ -283,20 +349,20 @@ class ReapEndToEnd(SimVaultCase):
         run = self.sv("run", "SVTEST l", "--lease", "t", "--", "/usr/bin/true")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.make_history_old("SVTEST l", udid)
-        row = self.verdict("SVTEST l")
+        row = self.reap()[1]["SVTEST l"]
         self.assertEqual((row["verdict"], row["signals"]["leases"]), ("reclaimable", []))
 
     def test_live_held_lease_is_in_use(self):
         udid = self.create("SVTEST l")
         marker = os.path.join(self.base, "started")
         child = self.spawn("run", "SVTEST l", "--lease", "t", "--", "/bin/sh", "-c",
-                           f"touch {marker}; sleep 30")
+                           f"touch {marker}; exec sleep 30")
         try:
             deadline = time.time() + 20
             while not os.path.exists(marker) and time.time() < deadline:
                 time.sleep(0.05)
             self.make_history_old("SVTEST l", udid)
-            row = self.verdict("SVTEST l")
+            row = self.reap()[1]["SVTEST l"]
         finally:
             child.terminate()
             child.communicate(timeout=30)
@@ -315,7 +381,7 @@ class ReapEndToEnd(SimVaultCase):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(json.loads(r.stdout)["kind"], "usage")
 
-    def test_loki_push(self):
+    def capture_push(self, *flags, **env):
         server = http.server.HTTPServer(("127.0.0.1", 0), Capture)
         threading.Thread(target=server.handle_request, daemon=True).start()
         conf = os.path.join(self.base, "loki.json")
@@ -323,14 +389,41 @@ class ReapEndToEnd(SimVaultCase):
             json.dump({"url": f"http://127.0.0.1:{server.server_port}", "host": "testhost"}, h)
         Capture.bodies = []
         try:
-            r = self.sv("reap", "--report", "--json", SIM_VAULT_LOKI=conf)
+            r = self.sv("reap", "--report", "--json", *flags, SIM_VAULT_LOKI=conf, **env)
         finally:
             server.server_close()
+        return r
+
+    def test_loki_push_summary_and_one_line_per_device(self):
+        self.seed()
+        r = self.capture_push("--push")
         self.assertEqual(r.returncode, 0, r.stderr)
         stream = Capture.bodies[0]["streams"][0]
         self.assertEqual(stream["stream"], {"job": "sim-vault-reap", "host": "testhost"})
-        line = json.loads(stream["values"][0][1])
-        self.assertEqual((line["devices"], line["notInUse"]), (0, []))
+        lines = [json.loads(v[1]) for v in stream["values"]]
+        self.assertEqual(len({v[0] for v in stream["values"]}), len(lines))
+        self.assertEqual((lines[0]["type"], lines[0]["devices"]), ("summary", 4))
+        by_name = {l["name"]: l for l in lines[1:]}
+        self.assertEqual(set(by_name), {"SVTEST busy", "SVTEST idle", "SVTEST cold", "ZZ alien"})
+        idle = by_name["SVTEST idle"]
+        self.assertEqual((idle["type"], idle["verdict"], idle["role"], idle["booted"]),
+                         ("device", "reclaimable", "extra", True))
+        self.assertIsInstance(idle["bytes"], int)
+        self.assertTrue(idle["reasons"] and idle["overHardLimit"])
+        self.assertEqual(by_name["SVTEST busy"]["verdict"], "in-use")
+
+    def test_no_push_without_the_flag(self):
+        r = self.capture_push()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Capture.bodies, [])
+
+    def test_failed_run_still_pushes_an_error_line(self):
+        r = self.capture_push("--push", SV_TEST_RAISE_IN="all_devices")
+        self.assertEqual(r.returncode, 1)
+        lines = [json.loads(v[1]) for v in Capture.bodies[0]["streams"][0]["values"]]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["type"], "summary")
+        self.assertIn("injected", lines[0]["error"])
 
     def test_loki_failure_is_one_line(self):
         sock = socket.socket()
@@ -340,7 +433,7 @@ class ReapEndToEnd(SimVaultCase):
         conf = os.path.join(self.base, "loki.json")
         with open(conf, "w") as h:
             json.dump({"url": f"http://127.0.0.1:{port}"}, h)
-        r = self.sv("reap", "--report", "--json", SIM_VAULT_LOKI=conf)
+        r = self.sv("reap", "--report", "--json", "--push", SIM_VAULT_LOKI=conf)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len([line for line in r.stderr.splitlines() if "Loki" in line]), 1)
         self.assertTrue(json.loads(r.stdout)["ok"])

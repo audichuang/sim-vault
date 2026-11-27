@@ -3,11 +3,13 @@
 ## 4.2.0
 
 - New `reap --report`: classifies every local simulator as in-use, reclaimable,
-  undetermined or skip, with the raw signals (leases, `heavy status`, host-side tool
-  processes, last history use, size, `lastBootedAt`) and a summary. Read-only; `reap`
-  without `--report` exits 2, so there is no acting mode yet.
-- Optional Loki push of the summary and the devices not in use (`$SIM_VAULT_LOKI`, default
-  `~/.config/sim-vault/loki.json`) and a LaunchAgent in `contrib/launchd/`.
+  undetermined or skip, with the raw signals (leases, host processes naming the device,
+  last use from history and `lastBootedAt`, size) and a summary. It takes no device lock
+  and writes no sim-vault state, and stops after 300 s. `reap` without `--report` exits 2,
+  so there is no acting mode yet; README lists the limits to settle before one.
+- `reap --report --push` sends a summary line and one line per device to Loki
+  (`$SIM_VAULT_LOKI`, default `~/.config/sim-vault/loki.json`), or one `error` line when
+  the run fails. `contrib/launchd/` has a LaunchAgent for it.
 
 ## 4.1.0
 

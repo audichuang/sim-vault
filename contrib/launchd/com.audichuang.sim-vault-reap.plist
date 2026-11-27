@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Runs `sim-vault reap --report` every 15 minutes (report only, changes nothing).
+<!-- Runs `sim-vault reap --report --push` every 15 minutes (report only, changes nothing).
      Install:  cp this file ~/Library/LaunchAgents/
                launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.audichuang.sim-vault-reap.plist
      Remove:   launchctl bootout gui/$(id -u)/com.audichuang.sim-vault-reap
-     The summary goes to Loki when ~/.config/sim-vault/loki.json exists; stderr (push
+     The result goes to Loki as configured in ~/.config/sim-vault/loki.json; stderr (push
      failures, errors) goes to ~/Library/Logs/sim-vault-reap.log. -->
 <plist version="1.0">
 <dict>
@@ -13,7 +13,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>export PATH="$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; exec sim-vault reap --report &gt;/dev/null 2&gt;&gt;"$HOME/Library/Logs/sim-vault-reap.log"</string>
+    <string>export PATH="$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; exec sim-vault reap --report --push &gt;/dev/null 2&gt;&gt;"$HOME/Library/Logs/sim-vault-reap.log"</string>
   </array>
   <key>StartInterval</key><integer>900</integer>
   <key>RunAtLoad</key><true/>
