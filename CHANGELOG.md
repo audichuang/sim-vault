@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.2.0
+
+- New `reap --report`: classifies every local simulator as in-use, reclaimable,
+  undetermined or skip, with the raw signals (leases, `heavy status`, host-side tool
+  processes, last history use, size, `lastBootedAt`) and a summary. Read-only; `reap`
+  without `--report` exits 2, so there is no acting mode yet.
+- Optional Loki push of the summary and the devices not in use (`$SIM_VAULT_LOKI`, default
+  `~/.config/sim-vault/loki.json`) and a LaunchAgent in `contrib/launchd/`.
+
 ## 4.1.0
 
 - A caller whose session cannot be identified (null anchor, e.g. a launchd or cron job)

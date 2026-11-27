@@ -530,7 +530,7 @@ class SessionLeaseTests(SessionLeaseCase):
 
     def test_help_and_release_notes_cover_manual_sessions(self):
         version = self.sv("--version")
-        self.assertEqual((version.returncode, version.stdout), (0, "sim-vault 4.1.0\n"))
+        self.assertEqual((version.returncode, version.stdout), (0, "sim-vault 4.2.0\n"))
         for args, labels in (
             ((), ("whoami", "--lease auto", "--lease-scope", "--lease-prefix")),
             (("ensure",), ("--lease-scope", "--lease-prefix")),

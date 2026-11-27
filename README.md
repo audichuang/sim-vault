@@ -50,6 +50,7 @@ second release on; v3.1.0 is the first.
 | `status`  | Show the local device, archive and leases for a name |
 | `list`    | List archives in the vault |
 | `gc`      | Remove what interrupted runs left behind (use `--dry-run` first) |
+| `reap`    | `--report`: classify every local simulator as in use, reclaimable, undetermined or skip; changes nothing |
 
 Commands other than `run` take `--json`. `sim-vault --help` is the reference for subcommands, flags,
 environment variables (`SIM_VAULT_DIR`, `SIM_VAULT_HISTORY`) and the exit-code table that
@@ -105,6 +106,28 @@ and leaves the process running. Use the reported `lsof <lock path>` command
 to find candidates and verify ownership before using `kill <pid>`.
 The next command that takes the device lock removes the lease after the last
 holder exits.
+
+### Idle report
+
+`sim-vault reap --report [--json] [--recent 30m]` looks at every local simulator and says
+whether it is in use. It only reads: no lock, lease, shutdown, park or history line.
+
+A device is **in use** when it has a live lease, its name or UDID appears in
+`heavy status` (holder or waiter), a host-side tool (`xcodebuild`, `xcrun`/`simctl`,
+`sim-vault`, `xctrace`) names it on its command line, or `history.jsonl` used it within
+`--recent`. Processes running from inside CoreSimulator (`launchd_sim`, apps in the device)
+always carry the UDID and are ignored. When a signal cannot be read (process list, lease
+file, history, or a `heavy` that is installed but fails), the device is **undetermined**
+rather than reclaimable. A name whose first word never appears in sim-vault's archives or
+history is **skip**: reported, never a candidate. Roles: `temp` (`<prefix> tmp ...`),
+`resident` (has an archive), `extra` (known prefix, no archive). `overHardLimit` marks a
+booted device without a lease whose history has been quiet for 6 hours.
+
+When `$SIM_VAULT_LOKI` (default `~/.config/sim-vault/loki.json`, `{"url":
+"http://host:port", "host": "<label>"}`) exists, each run pushes its summary, plus name, verdict, idle
+time and size of every device not in use, as one line to Loki under `{job="sim-vault-reap", host=<label>}`; a failed push prints one line and
+does not change the exit code. `contrib/launchd/` has a LaunchAgent that runs the report
+every 15 minutes.
 
 ## Security
 

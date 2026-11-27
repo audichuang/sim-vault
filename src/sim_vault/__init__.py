@@ -26,6 +26,10 @@ commands (see `sim-vault <command> --help` for flags):
   whoami <name>    show this session's anchor and lease token without taking the device lock
   list             archives in the vault
   gc               remove what interrupted runs left behind (dry-run first)
+  reap --report    classify every local simulator as in-use, reclaimable, undetermined or
+                   skip (prefix not in sim-vault's records), and push a summary line to
+                   Loki when $SIM_VAULT_LOKI (default ~/.config/sim-vault/loki.json) exists;
+                   reads only: changes no device, lease or history
 Held leases protect a device while a process holds their lock and expire when it exits.
 For manual sessions, use ensure and release with --lease auto --lease-scope DIR.
 Ensure also takes --lease-prefix PREFIX for the token. Use whoami --lease-scope DIR to find it.
@@ -80,7 +84,7 @@ exit codes and what the caller does next:
 import argparse
 from contextlib import ExitStack
 import ctypes
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -96,8 +100,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
-__version__ = "4.1.0"
+__version__ = "4.2.0"
 TOOL_VERSION = "3"
 DEFAULT_VAULT = "/Volumes/WorkSpace/ios-sim"
 SIM_ROOT = os.path.expanduser("~/Library/Developer/CoreSimulator")
@@ -2536,6 +2541,329 @@ def gc(dry_run=False, leases_older_than=86400, prefix=None):
     return {"dryRun": dry_run, "deleted": deleted, "attention": attention}
 
 
+# -- reap (report only) ----------------------------------------------------------------
+# Classifies every local simulator as in use, reclaimable or not ours to touch. It only
+# reads: no device lock, no lease, no history line, no simctl call other than `list`.
+
+REAP_RECENT = 30 * 60          # history activity this recent counts as "in use"
+REAP_HARD_LIMIT = 6 * 3600     # booted, no lease, no history for this long
+# Host-side tools whose command line names a device. Processes started from inside
+# CoreSimulator (launchd_sim, apps in the device) always carry the UDID and are not users.
+REAP_HOST_TOOLS = {"xcodebuild", "xcrun", "simctl", "sim-vault", "xctrace", "instruments"}
+LOKI_CONF = os.environ.get("SIM_VAULT_LOKI") or os.path.expanduser(
+    "~/.config/sim-vault/loki.json")
+
+
+def parse_ts(text):
+    """Seconds since the epoch for history (+0800) and simctl (Z) timestamps, else None."""
+    if not isinstance(text, str):
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def history_last_use(path=None):
+    """({udid: ts}, {name: ts}, error) of the newest history line per device."""
+    by_udid, by_name = {}, {}
+    try:
+        with open(path or HISTORY_PATH, errors="replace") as handle:
+            lines = handle.readlines()
+    except FileNotFoundError:
+        return by_udid, by_name, None
+    except OSError as exc:
+        return by_udid, by_name, f"cannot read history: {exc}"
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        ts = parse_ts(record.get("ts")) if isinstance(record, dict) else None
+        if ts is None:
+            continue
+        for key, table in (("udid", by_udid), ("name", by_name)):
+            value = record.get(key)
+            if isinstance(value, str) and ts > table.get(value, 0):
+                table[value] = ts
+    return by_udid, by_name, None
+
+
+def name_prefix(name):
+    return name.split(" ", 1)[0]
+
+
+def reap_role(name, archived):
+    words = name.split(" ")
+    if len(words) > 1 and words[1] == "tmp":
+        return "temp"
+    return "resident" if name in archived else "extra"
+
+
+def known_names(history_names):
+    """(prefixes, archived names, vault readable). Prefixes come from sim-vault's own
+    records only: archives (this Mac's records, plus the vault when it can be listed,
+    which launchd jobs may not) and history. Reads only; never creates the vault."""
+    archived = set()
+    try:
+        entries = os.listdir(RECORD_DIR)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(RECORD_DIR, entry)) as handle:
+                name = json.load(handle).get("name")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(name, str):
+            archived.add(name)
+    vault = os.path.abspath(os.environ.get("SIM_VAULT_DIR") or DEFAULT_VAULT)
+    vault_readable = False
+    try:
+        if not same_volume(os.path.dirname(vault), SIM_ROOT):
+            archived.update(e[:-5] for e in os.listdir(vault)
+                            if e.endswith(".json") and not e.startswith("._"))
+            vault_readable = True
+    except OSError:
+        pass
+    names = archived | set(history_names)
+    return {name_prefix(n) for n in names if n}, archived, vault_readable
+
+
+def host_tool_processes(ps_text, self_pid=None):
+    """[(pid, args)] of host-side tools (REAP_HOST_TOOLS) from `ps -o pid=,args=` text.
+    A Python launcher counts when its script is one of them (sim-vault runs that way)."""
+    out = []
+    for row in ps_text.splitlines():
+        parts = row.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) == self_pid:
+            continue
+        words = parts[1].split()
+        if "/CoreSimulator/" in words[0]:
+            continue
+        names = [os.path.basename(w) for w in words[:2]]
+        if names[0] in REAP_HOST_TOOLS or (
+                names[0].lower().startswith("python") and len(names) > 1
+                and names[1] in REAP_HOST_TOOLS):
+            out.append((int(parts[0]), parts[1]))
+    return out
+
+
+def mentions(text, name, udid, names=()):
+    """The UDID or the name appears in text. xcodebuild -destination selects by name=, so
+    the name counts as well. A hit that is really a longer local device name ("<name> 2"
+    when that device exists) does not count; names are the local device names."""
+    if udid and udid.lower() in text.lower():
+        return True
+    longer = [n for n in names if len(n) > len(name) and n.startswith(name)]
+    for match in re.finditer(r"(?<![\w])" + re.escape(name) + r"(?!\w)", text):
+        if not any(re.match(re.escape(n) + r"(?!\w)", text[match.start():]) for n in longer):
+            return True
+    return False
+
+
+def heavy_status():
+    """(text, state): state is ok, absent (heavy not installed) or an error message."""
+    path = shutil.which("heavy")
+    if path is None:
+        return "", "absent"
+    try:
+        result = subprocess.run([path, "status"], capture_output=True, text=True,
+                                errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "", f"heavy status failed: {exc}"
+    if result.returncode != 0:
+        return "", f"heavy status exited {result.returncode}"
+    return result.stdout, "ok"
+
+
+def device_leases(name, present):
+    """(lease views, error) of leases that hold this device. Legacy leases on a UDID that
+    no longer exists do not count (gc lists them)."""
+    leases, held, unreadable = lease_snapshot(lease_dir(name), quiet=True)
+    views = []
+    for lease in leases:
+        if lease.get("kind") == "held":
+            continue
+        if lease.get("kind") != "session" and lease.get("udid") not in present:
+            continue
+        age = lease_age(lease)
+        views.append({"owner": lease.get("owner"), "kind": lease.get("kind") or "legacy",
+                      "ageSeconds": round(age) if age is not None else None})
+    for lease in held:
+        if lease.get("alive"):
+            views.append({"owner": lease.get("owner") or held_label(lease), "kind": "held",
+                          "ageSeconds": None})
+    error = f"unreadable lease file(s): {', '.join(unreadable)}" if unreadable else None
+    return views, error
+
+
+def dir_bytes(path):
+    try:
+        result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True,
+                                timeout=120)
+        return int(result.stdout.split()[0]) * 1024 if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
+
+
+def classify(device, leases, lease_error, ctx):
+    """One device's verdict: in-use, reclaimable, undetermined (a signal could not be read)
+    or skip (not ours to touch). The raw signals go out with it."""
+    name, udid, now = device["name"], device["udid"], ctx["now"]
+    booted = device.get("state") not in ("Shutdown", None)
+    prefix = name_prefix(name)
+    used = [ctx["byUdid"].get(udid), ctx["byName"].get(name)]
+    used = max([t for t in used if t is not None], default=None)
+    idle = max(0, now - used) if used is not None else None
+    names = ctx.get("names", ())
+    hosts = [{"pid": pid, "args": args[:300]} for pid, args in ctx["hostProcesses"]
+             if mentions(args, name, udid, names)]
+    heavy = (mentions(ctx["heavyText"], name, udid, names) if ctx["heavyState"] == "ok"
+             else None)
+    in_use, errors, skip = [], [], []
+    if leases:
+        in_use.append("lease: " + ", ".join(f"{l['owner']} ({l['kind']})" for l in leases))
+    if heavy:
+        in_use.append("named in `heavy status`")
+    if hosts:
+        in_use.append("host process: " + ", ".join(str(h["pid"]) for h in hosts))
+    if idle is not None and idle < ctx["recent"]:
+        in_use.append(f"history {idle / 60:.0f} min ago (< {ctx['recent'] / 60:g} min)")
+    for error in (lease_error, ctx["psError"], ctx["historyError"],
+                  None if ctx["heavyState"] in ("ok", "absent") else ctx["heavyState"]):
+        if error:
+            errors.append(error)
+    if not device.get("isAvailable", True):
+        skip.append("unavailable (runtime missing)")
+    if RESTORING.strip() in name:
+        skip.append("restore in progress or left over (gc handles it)")
+    if prefix not in ctx["prefixes"]:
+        skip.append(f"prefix {prefix!r} is not in sim-vault's archives or history")
+    if skip:
+        verdict, reasons = "skip", skip + in_use
+    elif in_use:
+        verdict, reasons = "in-use", in_use
+    elif errors:
+        verdict, reasons = "undetermined", errors
+    else:
+        verdict = "reclaimable"
+        reasons = ["no lease, heavy or host process; " + (
+            f"history {idle / 3600:.1f} h ago" if idle is not None else "never in history")]
+    over = booted and not leases and (idle is None or idle >= REAP_HARD_LIMIT)
+    if over:
+        reasons.append(f"booted without a lease and no history for "
+                       f"{REAP_HARD_LIMIT / 3600:g} h (hard limit)")
+    return {"name": name, "udid": udid, "state": device.get("state"), "booted": booted,
+            "runtime": device.get("runtime"), "prefix": prefix,
+            "prefixKnown": prefix in ctx["prefixes"],
+            "role": reap_role(name, ctx["archived"]) if prefix in ctx["prefixes"] else None,
+            "verdict": verdict, "reasons": reasons,
+            "overHardLimit": over,
+            "lastUsed": (datetime.fromtimestamp(used, timezone.utc).astimezone().isoformat(
+                timespec="seconds") if used is not None else None),
+            "idleSeconds": round(idle) if idle is not None else None,
+            "lastBootedAt": device.get("lastBootedAt"),
+            "signals": {"leases": leases, "heavy": heavy, "hostProcesses": hosts,
+                        "errors": errors}}
+
+
+def reap_summary(rows, ctx):
+    reclaimable = [r for r in rows if r["verdict"] == "reclaimable"]
+    idles = [r["idleSeconds"] for r in reclaimable if r["idleSeconds"] is not None]
+    count = lambda verdict: sum(1 for r in rows if r["verdict"] == verdict)
+    return {"devices": len(rows), "booted": sum(1 for r in rows if r["booted"]),
+            "bootedNoLease": sum(1 for r in rows if r["booted"] and not r["signals"]["leases"]),
+            "inUse": count("in-use"), "reclaimable": len(reclaimable),
+            "reclaimableBytes": sum(r["bytes"] or 0 for r in reclaimable),
+            "undetermined": count("undetermined"), "skipped": count("skip"),
+            "overHardLimit": sum(1 for r in rows if r["overHardLimit"]),
+            "longestIdleSeconds": max(idles) if idles else None,
+            "reclaimableNoHistory": len(reclaimable) - len(idles),
+            "vaultReadable": ctx["vaultReadable"], "heavy": ctx["heavyState"],
+            "recentMinutes": ctx["recent"] / 60}
+
+
+def reap_report(recent=REAP_RECENT):
+    by_udid, by_name, history_error = history_last_use()
+    prefixes, archived, vault_readable = known_names(by_name)
+    ps_text = ps_output("-axww", "-o", "pid=,args=")
+    heavy_text, heavy_state = heavy_status()
+    ctx = {"now": time.time(), "recent": recent, "byUdid": by_udid, "byName": by_name,
+           "historyError": history_error, "prefixes": prefixes, "archived": archived,
+           "vaultReadable": vault_readable, "heavyText": heavy_text,
+           "heavyState": heavy_state,
+           "hostProcesses": host_tool_processes(ps_text or "", os.getpid()),
+           "psError": None if ps_text is not None else "process list (ps) unreadable"}
+    devices = all_devices()
+    present = {d["udid"] for d in devices}
+    ctx["names"] = {d["name"] for d in devices}
+    rows = []
+    for device in sorted(devices, key=lambda d: (d["name"], d["udid"])):
+        try:
+            leases, lease_error = device_leases(device["name"], present)
+        except OSError as exc:
+            leases, lease_error = [], f"cannot read leases: {exc}"
+        row = classify(device, leases, lease_error, ctx)
+        row["bytes"] = dir_bytes(os.path.join(DEFAULT_SET, device["udid"]))
+        rows.append(row)
+    return {"mode": "report", "devices": rows, "summary": reap_summary(rows, ctx)}
+
+
+def loki_line(result):
+    """The summary plus a short line per device that is not in use, so the week's numbers
+    can be traced back to devices and reasons."""
+    return dict(result["summary"], notInUse=[
+        {"name": r["name"], "verdict": r["verdict"], "role": r["role"], "booted": r["booted"],
+         "idleSeconds": r["idleSeconds"], "bytes": r["bytes"],
+         "overHardLimit": r["overHardLimit"]}
+        for r in result["devices"] if r["verdict"] != "in-use"])
+
+
+def push_loki(summary):
+    """One line per run to Loki, {job="sim-vault-reap", host=...}. Best effort: no config
+    file means no push; any failure is one stderr line and does not change the exit code.
+    Config: $SIM_VAULT_LOKI or ~/.config/sim-vault/loki.json, {"url": ..., "host": ...}."""
+    try:
+        with open(LOKI_CONF) as handle:
+            conf = json.load(handle)
+        url = conf["url"].rstrip("/") + "/loki/api/v1/push"
+        host = conf.get("host") or socket.gethostname().split(".")[0].lower()
+    except FileNotFoundError:
+        return
+    except Exception as exc:  # noqa: BLE001 - reporting must not fail the run
+        log(f"warning: Loki config {LOKI_CONF} unreadable: {exc}")
+        return
+    try:
+        body = json.dumps({"streams": [{"stream": {"job": "sim-vault-reap", "host": host},
+                                        "values": [[str(time.time_ns()),
+                                                    json.dumps(summary)]]}]})
+        request = urllib.request.Request(url, body.encode(),
+                                         {"Content-Type": "application/json"})
+        urllib.request.urlopen(request, timeout=3).close()
+    except Exception as exc:  # noqa: BLE001
+        log(f"warning: Loki push failed (exit code unchanged): {exc}")
+
+
+def print_reap(result):
+    for row in result["devices"]:
+        size = f"{row['bytes'] / 1e9:.1f} GB" if row["bytes"] is not None else "?"
+        print(f"{row['verdict']}\t{row['name']}\t{row['udid']}\t{row['state']}\t{size}\t"
+              f"{row['lastUsed'] or '-'}\t{row['role']}\t{'; '.join(row['reasons'])}")
+    s = result["summary"]
+    print(f"summary: {s['devices']} devices, {s['bootedNoLease']} booted without a lease, "
+          f"{s['reclaimable']} reclaimable ({s['reclaimableBytes'] / 1e9:.1f} GB), "
+          f"{s['undetermined']} undetermined, {s['overHardLimit']} over the hard limit, "
+          f"longest idle {'-' if s['longestIdleSeconds'] is None else '%.1f h' % (s['longestIdleSeconds'] / 3600)}")
+
+
 # -- CLI -------------------------------------------------------------------------------
 
 class Parser(argparse.ArgumentParser):
@@ -2690,6 +3018,13 @@ Use --result-file to get the same fields as JSON.""")
     p.add_argument("--leases-older-than", type=parse_age, default=86400, metavar="AGE",
                    help="list legacy leases older than AGE (default 24h)")
     p.add_argument("--name-prefix", metavar="TEXT", help="only names starting with TEXT")
+    p = add("reap", "report which local simulators are in use and which could be parked; "
+                    "reads only (no lock, lease, shutdown or park)")
+    p.add_argument("--report", action="store_true",
+                   help="required: report mode is the only mode")
+    p.add_argument("--recent", type=parse_age, default=REAP_RECENT, metavar="AGE",
+                   help="history activity this recent counts as in use (default 30m; "
+                        "a bare number is seconds)")
     return parser
 
 
@@ -2885,6 +3220,14 @@ def main():
             result = list_archives()
             if not as_json:
                 print_list(result)
+        elif args.command == "reap":
+            if not args.report:
+                raise Fail("reap only has a report mode", EXIT_USAGE, "usage",
+                           "run `sim-vault reap --report`")
+            result = reap_report(args.recent)
+            push_loki(loki_line(result))
+            if not as_json:
+                print_reap(result)
         else:
             result = gc(args.dry_run, args.leases_older_than, args.name_prefix)
         if result is not None:
